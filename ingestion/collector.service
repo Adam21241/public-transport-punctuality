@@ -1,0 +1,26 @@
+# systemd unit for the collector VM.
+# Install:  sudo cp collector.service /etc/systemd/system/ztm-collector.service
+#           sudo systemctl enable --now ztm-collector
+# Logs:     journalctl -u ztm-collector -f
+[Unit]
+Description=Warsaw ZTM GPS collector
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+# creates /var/lib/public-transport-punctuality owned by the service user
+StateDirectory=public-transport-punctuality
+Environment=OUTPUT_DIR=/var/lib/public-transport-punctuality/data
+Environment=PYTHONUNBUFFERED=1
+# ZTM_API_KEY=... and optional HEALTHCHECK_URL=...
+EnvironmentFile=/etc/public-transport-punctuality/collector.env
+ExecStart=/usr/bin/python3 /opt/public-transport-punctuality/collector.py
+Restart=always
+RestartSec=5
+# SIGTERM -> the script closes the file cleanly
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
