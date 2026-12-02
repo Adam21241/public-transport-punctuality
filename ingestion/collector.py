@@ -27,9 +27,9 @@ real environment variables win):
     MAX_ATTEMPTS       default 3 (per poll, backoff 1 s, 2 s, ...)
     HEALTHCHECK_URL    optional, e.g. https://hc-ping.com/<uuid>
 
-Usage:
-    python collector.py          # run forever
-    python collector.py --once   # single poll, handy for a smoke test
+Usage (from the repo root):
+    uv run ingestion/collector.py          # run forever
+    uv run ingestion/collector.py --once   # single poll, handy for a smoke test
 """
 from __future__ import annotations
 
