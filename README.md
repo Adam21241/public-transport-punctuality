@@ -21,25 +21,26 @@ Azure, Terraform, Databricks Asset Bundles + GitHub Actions.
 ## Repository layout
 
 ```
+pyproject.toml        Python version + dependencies (managed with uv)
 ingestion/
   collector.py        raw GPS collector (polls api.um.warszawa.pl every 10 s)
   collector.service   systemd unit for the collector VM
   .env.example        settings template (copy to .env)
-  requirements.txt
 ```
 
 ## Quick start (collector)
 
+Requires [uv](https://docs.astral.sh/uv/) (`brew install uv`); it installs Python 3.12 itself if missing.
+
 ```bash
-cd ingestion
-cp .env.example .env          # fill in ZTM_API_KEY
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-python collector.py --once    # one poll, smoke test
-python collector.py           # run continuously (Ctrl+C to stop)
+uv sync                                   # creates .venv with Python 3.12 + dependencies
+cp ingestion/.env.example ingestion/.env  # fill in ZTM_API_KEY
+uv run ingestion/collector.py --once      # one poll, smoke test
+uv run ingestion/collector.py             # run continuously (Ctrl+C to stop)
 ```
 
-Output: `data/vehicle_positions/date=YYYY-MM-DD/HH.jsonl.gz` (UTC).
+Output: `data/vehicle_positions/date=YYYY-MM-DD/HH.jsonl.gz` (UTC), relative to the
+directory you run it from; set `OUTPUT_DIR` in `.env` to change it.
 
 ## Design decisions
 
