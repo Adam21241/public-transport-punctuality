@@ -1,0 +1,11 @@
+# Copy to terraform.tfvars (git-ignored) and fill in.
+
+# Your public IP, the only address allowed to SSH:  curl -s ifconfig.me
+ssh_allowed_cidr = "203.0.113.10/32"
+
+# Where the "no new data" alert goes.
+alert_email = "you@example.com"
+
+# Optional overrides:
+# ssh_public_key_path = "~/.ssh/id_rsa.pub"
+# vm_size             = "Standard_B1ls"
