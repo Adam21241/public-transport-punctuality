@@ -1,0 +1,12 @@
+# Uploads closed hourly files to Blob storage. Started by ztm-ship.timer.
+# Logs: journalctl -u ztm-ship
+[Unit]
+Description=Upload closed GPS files to Blob storage
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ptp
+StateDirectory=ptp
+ExecStart=/opt/ptp/ship.sh

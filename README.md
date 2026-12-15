@@ -24,8 +24,11 @@ Azure, Terraform, Databricks Asset Bundles + GitHub Actions.
 pyproject.toml        Python version + dependencies (managed with uv)
 ingestion/
   collector.py        raw GPS collector (polls api.um.warszawa.pl every 10 s)
-  collector.service   systemd unit for the collector VM
   .env.example        settings template (copy to .env)
+infra/
+  bootstrap.sh        one-time: storage for Terraform remote state
+  collector/          Terraform: VM, ADLS Gen2, Key Vault, "no new data" alert
+    vm/               scripts and systemd units installed on the VM by cloud-init
 ```
 
 ## Quick start (collector)

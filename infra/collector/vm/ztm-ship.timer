@@ -1,0 +1,12 @@
+# Every hour at :07 - the previous hour's file is gzipped at :00.
+[Unit]
+Description=Hourly upload of closed GPS files
+
+[Timer]
+OnCalendar=*-*-* *:07:00
+RandomizedDelaySec=60
+# run a missed upload after a reboot
+Persistent=true
+
+[Install]
+WantedBy=timers.target
