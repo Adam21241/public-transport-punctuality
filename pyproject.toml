@@ -5,5 +5,6 @@ description = "Punctuality of Warsaw public transport: streaming + batch lakehou
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "confluent-kafka>=2.6",
     "requests>=2.31",
 ]
