@@ -7,6 +7,14 @@ bronze layer's job) as one JSON line to the file for the current UTC hour.
 When the hour is over, the file is gzipped atomically; only closed
 ``*.jsonl.gz`` files are meant to be shipped downstream (azcopy -> Blob).
 
+With --sink both, every vehicle of a successful poll is also sent live to
+Kafka, one message per vehicle:
+    key:       "bus:1000"  (type + vehicle number -> same partition, kept in order)
+    value:     {"fetched_at": "...Z", "vehicle_type": "bus", "vehicle": {...raw API record...}}
+    timestamp: fetched_at
+The file is written first and stays the source of truth; Kafka is sent
+asynchronously, so a Kafka outage never stops or slows down collection.
+
 Layout (UTC, Hive-style partition):
     $OUTPUT_DIR/vehicle_positions/date=2026-11-30/08.jsonl      <- current hour, open
     $OUTPUT_DIR/vehicle_positions/date=2026-11-30/07.jsonl.gz   <- closed, ready to ship
@@ -26,10 +34,14 @@ real environment variables win):
     REQUEST_TIMEOUT_S  default 5
     MAX_ATTEMPTS       default 3 (per poll, backoff 1 s, 2 s, ...)
     HEALTHCHECK_URL    optional, e.g. https://hc-ping.com/<uuid>
+    SINK               files (default) | both  (files + live Kafka)
+    KAFKA_BOOTSTRAP    default localhost:9092
+    KAFKA_TOPIC        default ztm.vehicle_positions
 
 Usage (from the repo root):
     uv run ingestion/collector.py          # run forever
     uv run ingestion/collector.py --once   # single poll, handy for a smoke test
+    uv run ingestion/collector.py --sink both   # also stream to Kafka (docker compose up -d)
 """
 from __future__ import annotations
 
@@ -53,6 +65,7 @@ API_URL = "https://api.um.warszawa.pl/api/action/busestrams_get/"
 RESOURCE_ID = "f2e5503e-927d-4ad3-9500-4ab9e55deb59"
 VEHICLE_TYPES = {1: "bus", 2: "tram"}
 DATASET = "vehicle_positions"
+SINKS = ("files", "both")
 HEALTHCHECK_EVERY_S = 60
 USER_AGENT = "public-transport-punctuality-collector/1.0 (portfolio project)"
 
@@ -69,6 +82,9 @@ class Config:
     timeout_s: float
     max_attempts: int
     healthcheck_url: str | None
+    sink: str
+    kafka_bootstrap: str
+    kafka_topic: str
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -82,6 +98,9 @@ class Config:
             timeout_s=float(os.environ.get("REQUEST_TIMEOUT_S", "5")),
             max_attempts=max(1, int(os.environ.get("MAX_ATTEMPTS", "3"))),
             healthcheck_url=os.environ.get("HEALTHCHECK_URL") or None,
+            sink=os.environ.get("SINK", "files").strip().lower(),
+            kafka_bootstrap=os.environ.get("KAFKA_BOOTSTRAP", "localhost:9092"),
+            kafka_topic=os.environ.get("KAFKA_TOPIC", "ztm.vehicle_positions"),
         )
 
 
@@ -233,6 +252,92 @@ class HourlyWriter:
             job.join()
 
 
+# --------------------------------------------------------------------------- kafka
+class KafkaSink:
+    """Live copy of successful polls to Kafka, one message per vehicle.
+
+    Fully asynchronous: produce() only queues locally; librdkafka delivers and
+    retries in the background (for message.timeout.ms). If the local queue is
+    full - Kafka down for a long time - messages are dropped and counted rather
+    than blocking the polling loop: the hourly file has them anyway.
+    """
+
+    LOG_EVERY_S = 60
+
+    def __init__(self, bootstrap: str, topic: str, producer=None) -> None:
+        if producer is None:
+            from confluent_kafka import Producer  # only needed with --sink both
+
+            producer = Producer({
+                "bootstrap.servers": bootstrap,
+                "client.id": "ztm-collector",
+                "enable.idempotence": True,  # no duplicates on retries
+                "acks": "all",
+                "linger.ms": 50,
+                "compression.type": "lz4",
+                "message.timeout.ms": 300_000,  # keep retrying for 5 min
+            })
+            self._check_topic(producer, bootstrap, topic)
+        self.producer, self.topic = producer, topic
+        self.delivered = self.failed = self.dropped = 0
+        self._last_log = 0.0
+
+    @staticmethod
+    def _check_topic(producer, bootstrap: str, topic: str) -> None:
+        """Warn early, but never stop collecting because of Kafka."""
+        try:
+            meta = producer.list_topics(topic, timeout=5)
+            err = meta.topics[topic].error
+            if err is not None:
+                log.error("Kafka topic %r not available (%s) - run `docker compose up -d`. "
+                          "Files are still written.", topic, err)
+        except Exception as exc:  # noqa: BLE001 - any client error is just a warning here
+            log.warning("Kafka at %s not reachable yet (%s); will keep retrying. Files are still written.",
+                        bootstrap, exc)
+
+    def _on_delivery(self, err, _msg) -> None:
+        if err is None:
+            self.delivered += 1
+        else:
+            self.failed += 1
+            self._log_problems(f"last error: {err}")
+
+    def _log_problems(self, detail: str) -> None:
+        now = time.monotonic()
+        if now - self._last_log >= self.LOG_EVERY_S:
+            self._last_log = now
+            log.warning("Kafka: %d delivered, %d failed, %d dropped (%s)",
+                        self.delivered, self.failed, self.dropped, detail)
+
+    def send_poll(self, record: dict) -> int:
+        """Queue every vehicle of one poll; returns how many were queued."""
+        if not record["ok"]:
+            return 0  # failed polls stay in the file only
+        vehicle_type = VEHICLE_TYPES.get(record["type"], str(record["type"]))
+        ts_ms = int(datetime.fromisoformat(record["fetched_at"].replace("Z", "+00:00")).timestamp() * 1000)
+        queued = 0
+        for vehicle in record["payload"]["result"]:
+            value = json.dumps(
+                {"fetched_at": record["fetched_at"], "vehicle_type": vehicle_type, "vehicle": vehicle},
+                ensure_ascii=False, separators=(",", ":"),
+            ).encode()
+            try:
+                self.producer.produce(self.topic, key=f"{vehicle_type}:{vehicle.get('VehicleNumber')}",
+                                      value=value, timestamp=ts_ms, on_delivery=self._on_delivery)
+                queued += 1
+            except BufferError:
+                self.dropped += 1
+        if self.dropped:
+            self._log_problems("local queue full - is Kafka down?")
+        self.producer.poll(0)  # serve delivery callbacks
+        return queued
+
+    def close(self) -> None:
+        remaining = self.producer.flush(10)
+        log.info("Kafka: %d delivered, %d failed, %d dropped, %d undelivered at shutdown",
+                 self.delivered, self.failed, self.dropped, remaining)
+
+
 # --------------------------------------------------------------------------- main loop
 class Healthcheck:
     def __init__(self, url: str | None, session: requests.Session) -> None:
@@ -260,18 +365,23 @@ def run(cfg: Config, once: bool) -> None:
     session.headers["User-Agent"] = USER_AGENT
     writer = HourlyWriter(cfg.output_dir)
     health = Healthcheck(cfg.healthcheck_url, session)
+    kafka = KafkaSink(cfg.kafka_bootstrap, cfg.kafka_topic) if cfg.sink == "both" else None
     writer.close_stale(utc_now())
-    log.info("collecting every %.0f s into %s", cfg.interval_s, writer.root.resolve())
+    log.info("collecting every %.0f s into %s%s", cfg.interval_s, writer.root.resolve(),
+             f" and Kafka {cfg.kafka_bootstrap}/{cfg.kafka_topic}" if kafka else "")
 
     next_tick = time.monotonic()
     try:
         while not STOP.is_set():
             records = []
+            sent = 0
             for vehicle_type in VEHICLE_TYPES:
                 record, fetched = fetch(session, cfg, vehicle_type)
-                writer.write(record, fetched)
+                writer.write(record, fetched)  # file first: it is the source of truth
+                if kafka:
+                    sent += kafka.send_poll(record)
                 records.append(record)
-            log.info(" | ".join(summary(r) for r in records))
+            log.info(" | ".join(summary(r) for r in records) + (f" | kafka +{sent}" if kafka else ""))
             if all(r["ok"] for r in records):
                 health.ping()
             if once:
@@ -287,17 +397,24 @@ def run(cfg: Config, once: bool) -> None:
             STOP.wait(max(0.0, next_tick - time.monotonic()))
     finally:
         writer.close()
+        if kafka:
+            kafka.close()
         log.info("stopped")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--once", action="store_true", help="single poll, then exit")
+    parser.add_argument("--sink", choices=SINKS, help="files (default) or both = files + live Kafka")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     load_dotenv(Path(__file__).resolve().with_name(".env"))
+    if args.sink:
+        os.environ["SINK"] = args.sink
     cfg = Config.from_env()
+    if cfg.sink not in SINKS:
+        sys.exit(f"SINK must be one of {SINKS}, got {cfg.sink!r}")
 
     for sig in (signal.SIGINT, signal.SIGTERM):  # systemd stop / Ctrl+C
         signal.signal(sig, lambda *_: STOP.set())
