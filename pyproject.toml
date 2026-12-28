@@ -8,3 +8,10 @@ dependencies = [
     "confluent-kafka>=2.6",
     "requests>=2.31",
 ]
+
+[dependency-groups]
+# only for the Spark jobs: uv run --group spark ...  (the collector does not need it)
+spark = [
+    "pyspark>=4.1,<4.2",
+    "delta-spark>=4.3,<4.4",
+]
