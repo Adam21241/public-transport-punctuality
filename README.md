@@ -25,7 +25,8 @@ uv run --group spark batch/delays.py
 ```
 
 Writes `data/lake/silver/stop_arrivals`: for every stop of a line + brigade, the GPS reading
-closest to the stop (up to 100 m, scheduled time -10/+30 min) and its delay in seconds.
+closest to the stop (up to 100 m, scheduled time -10/+30 min, vehicle moving in the trip's
+direction - the platform across the street does not count) and its delay in seconds.
 Limits: the first stop of a trip is skipped (vehicles wait there), larger delays are not
 matched, and only days that have a timetable snapshot are covered.
 
@@ -118,7 +119,8 @@ uv run --group spark batch/delays.py
 ```
 
 Writes `data/lake/silver/stop_arrivals`: for every stop of a line + brigade, the GPS reading
-closest to the stop (up to 100 m, scheduled time -10/+30 min) and its delay in seconds.
+closest to the stop (up to 100 m, scheduled time -10/+30 min, vehicle moving in the trip's
+direction - the platform across the street does not count) and its delay in seconds.
 Limits: the first stop of a trip is skipped (vehicles wait there), larger delays are not
 matched, and only days that have a timetable snapshot are covered.
 
