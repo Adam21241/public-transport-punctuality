@@ -17,15 +17,16 @@ from deltalake import DeltaTable
 TABLE = f"{os.getenv('LAKE_PATH', 'data/lake')}/silver/stop_arrivals"
 LATE_S = 180
 COLUMNS = ["service_date", "vehicle_type", "line", "stop_id", "stop_name", "stop_lat", "stop_lon",
-           "scheduled_local", "delay_s"]
+           "scheduled_local", "actual_local", "delay_s"]
 
 
 @st.cache_data(ttl=300)
 def load() -> pd.DataFrame:
     df = DeltaTable(TABLE).to_pandas(columns=COLUMNS)
     # stored as Warsaw wall-clock time; drop the time zone label so it is not shifted
-    if df["scheduled_local"].dt.tz is not None:
-        df["scheduled_local"] = df["scheduled_local"].dt.tz_localize(None)
+    for column in ("scheduled_local", "actual_local"):
+        if df[column].dt.tz is not None:
+            df[column] = df[column].dt.tz_localize(None)
     df["delay_min"] = df["delay_s"] / 60
     df["late"] = df["delay_s"] > LATE_S
     return df
@@ -71,7 +72,9 @@ def main() -> None:
     a.metric("Przejazdy przez przystanki", f"{len(df):,}".replace(",", " "))
     b.metric("Mediana opóźnienia", f"{df['delay_s'].median():.0f} s")
     c.metric("Spóźnione ponad 3 min", f"{df['late'].mean():.1%}")
-    st.caption(f"Dane od {df['scheduled_local'].min():%d.%m %H:%M} do {df['scheduled_local'].max():%d.%m %H:%M}")
+    st.caption(f"Przejazdy zaobserwowane od {df['actual_local'].min():%d.%m %H:%M} do {df['actual_local'].max():%d.%m %H:%M}")
+    suspicious = (df["delay_min"] > 15).sum()
+    st.caption(f"Spóźnienie ponad 15 min: {suspicious} przejazdów ({suspicious / len(df):.1%}) - część może być źle dopasowana.")
 
     min_n = st.slider("Minimum przejazdów, żeby linia/przystanek się liczyły", 1, 100, 20)
 
@@ -81,7 +84,10 @@ def main() -> None:
     st.bar_chart((worst["late"] * 100).rename("% spóźnionych > 3 min"), sort=False)
 
     st.subheader("Opóźnienie w ciągu dnia (mediana, minuty)")
-    st.line_chart(df.groupby(df["scheduled_local"].dt.floor("15min"))["delay_min"].median())
+    # by the time the vehicle was SEEN: grouping by scheduled time would leave only
+    # very late vehicles for hours before the collection started
+    slots = df.groupby(df["actual_local"].dt.floor("5min"))["delay_min"].agg(["median", "size"])
+    st.line_chart(slots.loc[slots["size"] >= 30, "median"])
 
     st.subheader("Przystanki na mapie")
     st.caption("zielony: o czasie · pomarańczowy: 1-3 min · czerwony: ponad 3 min · niebieski: przed czasem")
