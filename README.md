@@ -18,6 +18,18 @@ The published timetable only looks forward, so run it on every day you collect G
 Sources: [mkuran.pl GTFS](https://mkuran.pl/gtfs/) (brigade = `block_short_name`),
 [Open-Meteo](https://open-meteo.com/).
 
+## Delays
+
+```bash
+uv run --group spark batch/delays.py
+```
+
+Writes `data/lake/silver/stop_arrivals`: for every stop of a line + brigade, the GPS reading
+closest to the stop (up to 100 m, scheduled time -10/+30 min, vehicle moving in the trip's
+direction - the platform across the street does not count) and its delay in seconds.
+Limits: the first stop of a trip is skipped (vehicles wait there), larger delays are not
+matched, and only days that have a timetable snapshot are covered.
+
 ## Planned architecture
 
 ```
@@ -41,6 +53,7 @@ streaming/
   bronze.py           Kafka -> Delta: raw readings without repeats
 batch/
   reference_data.py   daily timetable (GTFS) + weather -> Delta
+  delays.py           actual vs scheduled time at every stop -> Delta
 infra/
   bootstrap.sh        one-time: storage for Terraform remote state
   collector/          Terraform: VM, ADLS Gen2, Key Vault, "no new data" alert
@@ -98,6 +111,18 @@ Writes `data/lake/reference/{routes,stops,trips,stop_times,calendar*,weather}`, 
 The published timetable only looks forward, so run it on every day you collect GPS data.
 Sources: [mkuran.pl GTFS](https://mkuran.pl/gtfs/) (brigade = `block_short_name`),
 [Open-Meteo](https://open-meteo.com/).
+
+## Delays
+
+```bash
+uv run --group spark batch/delays.py
+```
+
+Writes `data/lake/silver/stop_arrivals`: for every stop of a line + brigade, the GPS reading
+closest to the stop (up to 100 m, scheduled time -10/+30 min, vehicle moving in the trip's
+direction - the platform across the street does not count) and its delay in seconds.
+Limits: the first stop of a trip is skipped (vehicles wait there), larger delays are not
+matched, and only days that have a timetable snapshot are covered.
 
 ## Plan
 
