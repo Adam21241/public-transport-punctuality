@@ -13,7 +13,7 @@ the next stop" model.
 uv run --group spark batch/reference_data.py   # same JAVA_HOME as above
 ```
 
-Writes `data/lake/reference/{routes,stops,trips,stop_times,weather}`, one snapshot per day.
+Writes `data/lake/reference/{routes,stops,trips,stop_times,calendar*,weather}`, one snapshot per day.
 The published timetable only looks forward, so run it on every day you collect GPS data.
 Sources: [mkuran.pl GTFS](https://mkuran.pl/gtfs/) (brigade = `block_short_name`),
 [Open-Meteo](https://open-meteo.com/).
@@ -94,7 +94,7 @@ delete `data/lake/` - Kafka keeps the messages for 7 days.
 uv run --group spark batch/reference_data.py   # same JAVA_HOME as above
 ```
 
-Writes `data/lake/reference/{routes,stops,trips,stop_times,weather}`, one snapshot per day.
+Writes `data/lake/reference/{routes,stops,trips,stop_times,calendar*,weather}`, one snapshot per day.
 The published timetable only looks forward, so run it on every day you collect GPS data.
 Sources: [mkuran.pl GTFS](https://mkuran.pl/gtfs/) (brigade = `block_short_name`),
 [Open-Meteo](https://open-meteo.com/).

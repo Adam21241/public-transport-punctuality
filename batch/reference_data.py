@@ -24,6 +24,8 @@ LAKE_PATH = os.getenv("LAKE_PATH", "data/lake")
 DOWNLOAD_DIR = Path(os.getenv("GTFS_DIR", "data/gtfs"))
 
 GTFS_FILES = ("routes", "stops", "trips", "stop_times")
+# which service_id runs on which date; a feed may ship one or both of these
+CALENDAR_FILES = ("calendar", "calendar_dates")
 
 
 def download_gtfs(snapshot: str) -> Path:
@@ -39,7 +41,9 @@ def download_gtfs(snapshot: str) -> Path:
     part.replace(zip_path)
     target = DOWNLOAD_DIR / "extracted" / snapshot
     with zipfile.ZipFile(zip_path) as archive:
-        archive.extractall(target, members=[f"{name}.txt" for name in GTFS_FILES])
+        wanted = [f"{name}.txt" for name in GTFS_FILES]
+        wanted += [f"{n}.txt" for n in CALENDAR_FILES if f"{n}.txt" in archive.namelist()]
+        archive.extractall(target, members=wanted)
     return target
 
 
@@ -55,18 +59,21 @@ def seconds_of_day(column: str):
 
 
 def timetable_tables(spark: SparkSession, folder: Path) -> dict[str, DataFrame]:
-    trips = read_gtfs(spark, folder, "trips").withColumns(
-        {
-            # service_id looks like "2026-12-29:PcS"
-            "service_date": F.to_date(F.substring("service_id", 1, 10)),
-            # GPS data has brigade "9", GTFS has "09"
-            "brigade": F.regexp_replace("block_short_name", "^0+", ""),
-        }
+    # GPS data has brigade "9", GTFS has "09". The date of a trip is not parsed
+    # from service_id (its format varies) - join it with the calendar tables.
+    trips = read_gtfs(spark, folder, "trips").withColumn(
+        "brigade", F.regexp_replace("block_short_name", "^0+", "")
     )
     stop_times = read_gtfs(spark, folder, "stop_times").withColumns(
         {"arrival_s": seconds_of_day("arrival_time"), "departure_s": seconds_of_day("departure_time")}
     )
+    calendars = {
+        name: read_gtfs(spark, folder, name)
+        for name in CALENDAR_FILES
+        if (folder / f"{name}.txt").exists()
+    }
     return {
+        **calendars,
         "routes": read_gtfs(spark, folder, "routes"),
         "stops": read_gtfs(spark, folder, "stops"),
         "trips": trips,
@@ -136,7 +143,10 @@ def main() -> None:
         saved = spark.read.format("delta").load(f"{LAKE_PATH}/reference/{name}")
         print(f"{name:>10}: {saved.where(F.col('snapshot_date') == snapshot).count():>9} rows")
 
-    dates = tables["trips"].agg(F.min("service_date"), F.max("service_date")).first()
+    if "calendar_dates" in tables:
+        dates = tables["calendar_dates"].agg(F.min("date"), F.max("date")).first()
+    else:
+        dates = tables["calendar"].agg(F.min("start_date"), F.max("end_date")).first()
     print(f"timetable covers: {dates[0]} .. {dates[1]}")
 
 
