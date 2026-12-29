@@ -5,7 +5,7 @@ joins live bus/tram GPS positions with the timetable and weather, computes
 delays per line and stop, and serves features for a "how late will it be at
 the next stop" model.
 
-> Status: stage 1 - collector streams live to a local Kafka.
+> Status: iteration 1 (local) - Spark streams Kafka into a bronze Delta table.
 
 ## Planned architecture
 
@@ -26,6 +26,8 @@ docker-compose.yml    local Kafka (KRaft) + topic setup + Kafka UI
 ingestion/
   collector.py        raw GPS collector (polls api.um.warszawa.pl every 10 s)
   .env.example        settings template (copy to .env)
+streaming/
+  bronze.py           Kafka -> Delta: raw readings without repeats
 infra/
   bootstrap.sh        one-time: storage for Terraform remote state
   collector/          Terraform: VM, ADLS Gen2, Key Vault, "no new data" alert
@@ -58,7 +60,31 @@ docker compose down                           # stop (add -v to delete the messa
 ```
 
 Each message is one vehicle reading: key `bus:1000`, value `{"fetched_at", "vehicle_type", "vehicle": {raw API record}}`,
-timestamp = `fetched_at`. Who reads it: Spark Structured Streaming (stage 3) -> bronze Delta table.
+timestamp = `fetched_at`. Who reads it: the bronze job below.
+
+## Bronze table (Spark)
+
+Requires Java 17 (`brew install openjdk@17`) and the local Kafka above.
+
+```bash
+export JAVA_HOME="$(brew --prefix openjdk@17)/libexec/openjdk.jdk/Contents/Home"
+uv run --group spark streaming/bronze.py --once   # catch up with Kafka and exit
+uv run --group spark streaming/bronze.py          # keep running, new batch every 10 s
+```
+
+Output: `data/lake/bronze/vehicle_positions` (Delta). To rebuild from scratch,
+delete `data/lake/` - Kafka keeps the messages for 7 days.
+
+## Plan
+
+| Iteration | Steps |
+|---|---|
+| 1 - everything local | Kafka · bronze table · timetable + weather · delays · results + dashboard |
+| 2 - cloud | Terraform (Databricks serverless + Event Hubs) · deploy the same code · CI/CD · monitoring |
+
+Streaming runs continuously on the laptop; in the cloud the same Structured Streaming
+code will run as a scheduled job (`availableNow`), because punctuality statistics do
+not need second-level latency and an always-on cluster costs far more.
 
 ## Design decisions
 
@@ -72,3 +98,5 @@ timestamp = `fetched_at`. Who reads it: Spark Structured Streaming (stage 3) -> 
 | One Kafka message per vehicle, key = `type:vehicle_number` | Readings of one vehicle stay in one partition, in order - needed for per-vehicle delay logic. |
 | Message timestamp = `fetched_at` | Downstream streaming jobs get a consistent event-time field. |
 | Topics created explicitly, auto-create disabled | A typo in a topic name fails loudly instead of creating a new topic. |
+| Bronze drops repeated readings (vehicle + GPS time) | Polling returns the same position more than once; repeats would look like a standing vehicle. |
+| Polling interval stays at 10 s | Measured: polling every 20 s would have captured only 56% of the readings in one sample. |
