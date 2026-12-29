@@ -16,15 +16,17 @@ from deltalake import DeltaTable
 
 TABLE = f"{os.getenv('LAKE_PATH', 'data/lake')}/silver/stop_arrivals"
 LATE_S = 180
+EARLY_S = -60  # ZTM: leaving more than 1 minute early is not punctual
 COLUMNS = ["service_date", "vehicle_type", "line", "stop_id", "stop_name", "stop_lat", "stop_lon",
-           "scheduled_local", "actual_local", "delay_s"]
+           "scheduled_local", "actual_local", "delay_s", "brigade", "scheduled_departure_local",
+           "actual_departure_local", "departure_delay_s", "departure_known", "is_last"]
 
 
 @st.cache_data(ttl=300)
 def load() -> pd.DataFrame:
     df = DeltaTable(TABLE).to_pandas(columns=COLUMNS)
     # stored as Warsaw wall-clock time; drop the time zone label so it is not shifted
-    for column in ("scheduled_local", "actual_local"):
+    for column in ("scheduled_local", "actual_local", "scheduled_departure_local", "actual_departure_local"):
         if df[column].dt.tz is not None:
             df[column] = df[column].dt.tz_localize(None)
     df["delay_min"] = df["delay_s"] / 60
@@ -40,6 +42,24 @@ def colour(delay_min: float) -> str:
     if delay_min < -1:
         return "#1f77b4"  # early
     return "#2ca02c"
+
+
+def early_departures(df: pd.DataFrame) -> pd.DataFrame:
+    # the last stop has no departure that passengers could miss
+    early = df[(df["departure_delay_s"] < EARLY_S) & df["departure_known"] & ~df["is_last"]]
+    early = early.sort_values("departure_delay_s")
+    return pd.DataFrame(
+        {
+            "linia": early["line"],
+            "brygada": early["brigade"],
+            "pojazd": early["vehicle_type"],
+            "przystanek": early["stop_name"] + " (" + early["stop_id"] + ")",
+            "rozkładowo": early["scheduled_departure_local"].dt.strftime("%d.%m %H:%M:%S"),
+            "faktycznie": early["actual_departure_local"].dt.strftime("%d.%m %H:%M:%S"),
+            "za wcześnie (min)": (-early["departure_delay_s"] / 60).round(1),
+            "uwaga": (early["departure_delay_s"] < -300).map({True: "ponad 5 min: pewnie złe dopasowanie", False: ""}),
+        }
+    )
 
 
 def main() -> None:
@@ -106,6 +126,15 @@ def main() -> None:
         ),
         hide_index=True,
     )
+
+    st.subheader("Anomalie: odjazdy ponad 1 min przed czasem")
+    early = early_departures(df)
+    st.caption(
+        f"{len(early)} z {len(df)} przejazdów. Bez pierwszego i ostatniego przystanku kursu. "
+        "Godzina faktyczna to ostatni odczyt GPS w promieniu 100 m (dokładność ok. 10 s)."
+    )
+    st.dataframe(early, hide_index=True)
+    st.download_button("Pobierz CSV", early.to_csv(index=False), "odjazdy_przed_czasem.csv", "text/csv")
 
 
 main()

@@ -7,47 +7,6 @@ the next stop" model.
 
 > Status: iteration 1 (local) - Spark streams Kafka into a bronze Delta table.
 
-## Timetable and weather
-
-```bash
-uv run --group spark batch/reference_data.py   # same JAVA_HOME as above
-```
-
-Writes `data/lake/reference/{routes,stops,trips,stop_times,calendar*,weather}`, one snapshot per day.
-The published timetable only looks forward, so run it on every day you collect GPS data.
-Sources: [mkuran.pl GTFS](https://mkuran.pl/gtfs/) (brigade = `block_short_name`),
-[Open-Meteo](https://open-meteo.com/).
-
-## Delays
-
-```bash
-uv run --group spark batch/delays.py
-```
-
-Writes `data/lake/silver/stop_arrivals`: for every stop of a line + brigade, the GPS reading
-closest to the stop (up to 100 m, scheduled time -10/+30 min, vehicle moving in the trip's
-direction - the platform across the street does not count) and its delay in seconds.
-Limits: the first stop of a trip is skipped (vehicles wait there), larger delays are not
-matched, and only days that have a timetable snapshot are covered.
-
-## Dashboard, and a whole day of data
-
-```bash
-uv run --group dashboard streamlit run dashboard/app.py
-```
-
-To collect for a day (laptop plugged in, lid open), after `docker compose up -d` and
-`reference_data.py`:
-
-```bash
-caffeinate -i uv run ingestion/collector.py --sink both   # terminal 1
-uv run --group spark streaming/bronze.py                  # terminal 2
-uv run --group dashboard streamlit run dashboard/app.py   # terminal 3
-uv run --group spark batch/delays.py                      # terminal 4, whenever you want fresh numbers
-```
-
-Then press "Odśwież" in the dashboard.
-
 ## Planned architecture
 
 ```
@@ -143,6 +102,9 @@ closest to the stop (up to 100 m, scheduled time -10/+30 min, vehicle moving in 
 direction - the platform across the street does not count) and its delay in seconds.
 Limits: the first stop of a trip is skipped (vehicles wait there), larger delays are not
 matched, and only days that have a timetable snapshot are covered.
+
+The dashboard lists departures more than 1 minute early (ZTM counts a departure as punctual
+from 1 minute early to 3 minutes late). Departure = last GPS reading within 100 m of the stop.
 
 ## Dashboard, and a whole day of data
 

@@ -23,6 +23,7 @@ MAX_DISTANCE_M = 100  # a bus at 30 km/h moves ~80 m between two 10 s readings
 MAX_EARLY_S = 10 * 60
 MAX_LATE_S = 30 * 60
 VISIT_BREAK_S = 120  # longer gap near the same stop = the vehicle came back
+MAX_GAP_S = 30  # a longer silence after the stop: departure time unknown
 
 
 def strip_zeros(column: str):
@@ -50,13 +51,13 @@ def scheduled_stops(trips, stop_times, stops, calendar_dates, service_dates) -> 
     ).join(F.broadcast(service_dates), "service_date")
     first_stop = Window.partitionBy("trip_id")
     in_order = Window.partitionBy("service_date", "trip_id").orderBy("seq")
-    times = stop_times.withColumn("seq", F.col("stop_sequence").cast("int")).withColumn(
-        "is_first", F.col("seq") == F.min("seq").over(first_stop)
+    times = stop_times.withColumn("seq", F.col("stop_sequence").cast("int")).withColumns(
+        {"is_first": F.col("seq") == F.min("seq").over(first_stop), "is_last": F.col("seq") == F.max("seq").over(first_stop)}
     )
     return (
         trips.select("trip_id", "service_id", F.col("route_id").alias("line"), "brigade", "trip_headsign")
         .join(services, "service_id")
-        .join(times.select("trip_id", "stop_id", "seq", "arrival_s", "is_first"), "trip_id")
+        .join(times.select("trip_id", "stop_id", "seq", "arrival_s", "departure_s", "is_first", "is_last"), "trip_id")
         .join(
             stops.select(
                 "stop_id",
@@ -73,7 +74,8 @@ def scheduled_stops(trips, stop_times, stops, calendar_dates, service_dates) -> 
         .where(~F.col("is_first"))
         # arrival_s may exceed 24 h: the trip then runs past midnight
         .withColumn("scheduled_s", F.unix_timestamp(F.col("service_date").cast("timestamp")) + F.col("arrival_s"))
-        .drop("is_first", "arrival_s", "service_id")
+        .withColumn("scheduled_dep_s", F.col("scheduled_s") - F.col("arrival_s") + F.col("departure_s"))
+        .drop("is_first", "arrival_s", "departure_s", "service_id")
     )
 
 
@@ -83,6 +85,7 @@ def local_positions(bronze: DataFrame) -> DataFrame:
     moved = bronze.withColumns(
         {"from_lat": F.lag("lat").over(track), "from_lon": F.lag("lon").over(track)}
     )
+    moved = moved.withColumn("next_time", F.lead("gps_time").over(track))
     return moved.select(
         "vehicle_type",
         "vehicle_number",
@@ -93,6 +96,8 @@ def local_positions(bronze: DataFrame) -> DataFrame:
         "from_lat",
         "from_lon",
         F.unix_timestamp(local).alias("gps_s"),
+        # seconds until this vehicle reported again (null: no later data)
+        (F.unix_timestamp("next_time") - F.unix_timestamp("gps_time")).alias("gap_after_s"),
         F.to_date(local).alias("local_date"),
     )
 
@@ -112,7 +117,7 @@ def stop_arrivals(positions: DataFrame, schedule: DataFrame) -> DataFrame:
         positions.join(served, ["line", "brigade"])
         .withColumn("distance_m", F.sqrt(dx * dx + dy * dy))
         .where(F.col("distance_m") <= MAX_DISTANCE_M)
-        .where(same_way > 0)
+        .withColumn("same_way", same_way > 0)
     )
     # readings near a stop with no long break between them are one visit
     at_stop = Window.partitionBy(
@@ -121,12 +126,19 @@ def stop_arrivals(positions: DataFrame, schedule: DataFrame) -> DataFrame:
     in_time = at_stop.orderBy("gps_s")
     visit = ["vehicle_type", "vehicle_number", "line", "brigade", "stop_id", "prev_lat", "prev_lon", "visit_no"]
     closest = Window.partitionBy(*visit).orderBy("distance_m", "gps_s")
+    whole = Window.partitionBy(*visit)
     visits = (
         near.withColumn("new", (F.col("gps_s") - F.lag("gps_s").over(in_time) > VISIT_BREAK_S).cast("int"))
         .withColumn("visit_no", F.sum(F.coalesce("new", F.lit(0))).over(in_time))
+        # departure = last reading near the stop, standing readings included.
+        # Trusted only if the vehicle reported again soon after leaving.
+        .withColumn("last", F.max(F.struct("gps_s", F.coalesce("gap_after_s", F.lit(10**9)).alias("gap"))).over(whole))
+        .withColumn("left_s", F.col("last.gps_s"))
+        .withColumn("departure_known", F.col("last.gap") <= MAX_GAP_S)
+        .where("same_way")
         .withColumn("rank", F.row_number().over(closest))
         .where("rank = 1")
-        .drop("new", "rank", "stop_lat", "stop_lon", "from_lat", "from_lon")
+        .drop("new", "rank", "stop_lat", "stop_lon", "from_lat", "from_lon", "same_way", "last", "gap_after_s")
     )
     # one visit belongs to one trip: the one scheduled nearest to it ...
     matched = (
@@ -150,6 +162,10 @@ def stop_arrivals(positions: DataFrame, schedule: DataFrame) -> DataFrame:
             F.timestamp_seconds("scheduled_s").alias("scheduled_local"),
             F.timestamp_seconds("gps_s").alias("actual_local"),
             "delay_s", F.round("distance_m").alias("distance_m"),
+            F.timestamp_seconds("scheduled_dep_s").alias("scheduled_departure_local"),
+            F.timestamp_seconds("left_s").alias("actual_departure_local"),
+            (F.col("left_s") - F.col("scheduled_dep_s")).alias("departure_delay_s"),
+            "departure_known", "is_last",
         )
     )
 
