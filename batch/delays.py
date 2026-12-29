@@ -20,6 +20,7 @@ TZ = "Europe/Warsaw"
 MAX_DISTANCE_M = 100  # a bus at 30 km/h moves ~80 m between two 10 s readings
 MAX_EARLY_S = 10 * 60
 MAX_LATE_S = 30 * 60
+VISIT_BREAK_S = 120  # longer gap near the same stop = the vehicle came back
 
 
 def strip_zeros(column: str):
@@ -77,22 +78,44 @@ def local_positions(bronze: DataFrame) -> DataFrame:
 
 
 def stop_arrivals(positions: DataFrame, schedule: DataFrame) -> DataFrame:
+    """First find real visits of a stop in the GPS data, then give each to one trip."""
     # metres between two nearby points (flat-earth approximation, fine for 100 m)
     dy = (F.col("lat") - F.col("stop_lat")) * 111_320
     dx = (F.col("lon") - F.col("stop_lon")) * 111_320 * F.cos(F.radians("stop_lat"))
-    candidates = (
-        positions.join(schedule, ["line", "brigade"])
-        .where(F.col("gps_s").between(F.col("scheduled_s") - MAX_EARLY_S, F.col("scheduled_s") + MAX_LATE_S))
+    served = schedule.select("line", "brigade", "stop_id", "stop_lat", "stop_lon").distinct()
+    near = (
+        positions.join(served, ["line", "brigade"])
         .withColumn("distance_m", F.sqrt(dx * dx + dy * dy))
         .where(F.col("distance_m") <= MAX_DISTANCE_M)
     )
-    closest = Window.partitionBy("vehicle_type", "vehicle_number", "trip_id", "service_date", "seq").orderBy(
-        "distance_m", "gps_s"
+    # readings near a stop with no long break between them are one visit
+    at_stop = Window.partitionBy("vehicle_type", "vehicle_number", "line", "brigade", "stop_id")
+    in_time = at_stop.orderBy("gps_s")
+    visit = ["vehicle_type", "vehicle_number", "line", "brigade", "stop_id", "visit_no"]
+    closest = Window.partitionBy(*visit).orderBy("distance_m", "gps_s")
+    visits = (
+        near.withColumn("new", (F.col("gps_s") - F.lag("gps_s").over(in_time) > VISIT_BREAK_S).cast("int"))
+        .withColumn("visit_no", F.sum(F.coalesce("new", F.lit(0))).over(in_time))
+        .withColumn("rank", F.row_number().over(closest))
+        .where("rank = 1")
+        .drop("new", "rank", "stop_lat", "stop_lon")
+    )
+    # one visit belongs to one trip: the one scheduled nearest to it ...
+    matched = (
+        visits.join(schedule.drop("stop_lat", "stop_lon"), ["line", "brigade", "stop_id"])
+        .withColumn("delay_s", F.col("gps_s") - F.col("scheduled_s"))
+        .where(F.col("delay_s").between(-MAX_EARLY_S, MAX_LATE_S))
+    )
+    per_visit = Window.partitionBy(*visit).orderBy(F.abs("delay_s"), "scheduled_s")
+    # ... and one scheduled stop of a trip gets one visit
+    per_stop = Window.partitionBy("vehicle_type", "vehicle_number", "trip_id", "service_date", "seq").orderBy(
+        F.abs("delay_s"), "distance_m"
     )
     return (
-        candidates.withColumn("rank", F.row_number().over(closest))
-        .where("rank = 1")
-        .withColumn("delay_s", F.col("gps_s") - F.col("scheduled_s"))
+        matched.withColumn("a", F.row_number().over(per_visit))
+        .where("a = 1")
+        .withColumn("b", F.row_number().over(per_stop))
+        .where("b = 1")
         .select(
             "service_date", "vehicle_type", "vehicle_number", "line", "brigade", "trip_id",
             "trip_headsign", F.col("seq").alias("stop_sequence"), "stop_id", "stop_name",
@@ -150,11 +173,12 @@ def main() -> None:
     matched = seen.join(schedule.select("line", "brigade").distinct(), ["line", "brigade"]).count()
     print(f"\nline+brigade found in timetable: {matched} of {seen.count()}")
     print(f"stop arrivals: {result.count()}")
-    result.agg(
+    result.groupBy("vehicle_type").agg(
+        F.count("*").alias("arrivals"),
         F.percentile_approx("delay_s", 0.5).alias("median_delay_s"),
         F.round(F.avg((F.col("delay_s") > 180).cast("int")) * 100, 1).alias("pct_over_3min"),
     ).show()
-    result.select("line", "brigade", "stop_name", "scheduled_local", "actual_local", "delay_s").orderBy(
+    result.select("vehicle_type", "line", "brigade", "stop_name", "scheduled_local", "actual_local", "delay_s").orderBy(
         F.desc("actual_local")
     ).show(8, truncate=False)
 
