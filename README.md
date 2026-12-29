@@ -7,6 +7,17 @@ the next stop" model.
 
 > Status: iteration 1 (local) - Spark streams Kafka into a bronze Delta table.
 
+## Timetable and weather
+
+```bash
+uv run --group spark batch/reference_data.py   # same JAVA_HOME as above
+```
+
+Writes `data/lake/reference/{routes,stops,trips,stop_times,calendar*,weather}`, one snapshot per day.
+The published timetable only looks forward, so run it on every day you collect GPS data.
+Sources: [mkuran.pl GTFS](https://mkuran.pl/gtfs/) (brigade = `block_short_name`),
+[Open-Meteo](https://open-meteo.com/).
+
 ## Planned architecture
 
 ```
@@ -28,6 +39,8 @@ ingestion/
   .env.example        settings template (copy to .env)
 streaming/
   bronze.py           Kafka -> Delta: raw readings without repeats
+batch/
+  reference_data.py   daily timetable (GTFS) + weather -> Delta
 infra/
   bootstrap.sh        one-time: storage for Terraform remote state
   collector/          Terraform: VM, ADLS Gen2, Key Vault, "no new data" alert
@@ -74,6 +87,17 @@ uv run --group spark streaming/bronze.py          # keep running, new batch ever
 
 Output: `data/lake/bronze/vehicle_positions` (Delta). To rebuild from scratch,
 delete `data/lake/` - Kafka keeps the messages for 7 days.
+
+## Timetable and weather
+
+```bash
+uv run --group spark batch/reference_data.py   # same JAVA_HOME as above
+```
+
+Writes `data/lake/reference/{routes,stops,trips,stop_times,calendar*,weather}`, one snapshot per day.
+The published timetable only looks forward, so run it on every day you collect GPS data.
+Sources: [mkuran.pl GTFS](https://mkuran.pl/gtfs/) (brigade = `block_short_name`),
+[Open-Meteo](https://open-meteo.com/).
 
 ## Plan
 
