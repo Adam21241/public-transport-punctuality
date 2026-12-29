@@ -10,6 +10,8 @@ rebuilt from bronze on every run, so re-running never duplicates rows.
 from __future__ import annotations
 
 import os
+from datetime import timedelta
+from functools import reduce
 
 from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
@@ -28,9 +30,17 @@ def strip_zeros(column: str):
     return F.regexp_replace(column, "^0+", "")
 
 
-def latest_snapshot(table: DataFrame) -> DataFrame:
-    newest = table.agg(F.max("snapshot_date")).first()[0]
-    return table.where(F.col("snapshot_date") == F.lit(newest))
+def snapshot_for_each_date(calendar_dates: DataFrame, dates: list) -> dict:
+    """{service date: snapshot to use}. The newest snapshot taken on or before that day
+    that knows the day; a later download no longer contains past days."""
+    known = calendar_dates.select("snapshot_date", F.to_date("date", "yyyyMMdd").alias("d")).distinct()
+    rows = (
+        known.where(F.col("d").isin(dates) & (F.col("snapshot_date") <= F.col("d")))
+        .groupBy("d")
+        .agg(F.max("snapshot_date").alias("snapshot"))
+        .collect()
+    )
+    return {row["d"]: row["snapshot"] for row in rows}
 
 
 def scheduled_stops(trips, stop_times, stops, calendar_dates, service_dates) -> DataFrame:
@@ -120,7 +130,7 @@ def stop_arrivals(positions: DataFrame, schedule: DataFrame) -> DataFrame:
     )
     # one visit belongs to one trip: the one scheduled nearest to it ...
     matched = (
-        visits.join(schedule.drop("stop_lat", "stop_lon"), ["line", "brigade", "stop_id", "prev_lat", "prev_lon"])
+        visits.join(schedule, ["line", "brigade", "stop_id", "prev_lat", "prev_lon"])
         .withColumn("delay_s", F.col("gps_s") - F.col("scheduled_s"))
         .where(F.col("delay_s").between(-MAX_EARLY_S, MAX_LATE_S))
     )
@@ -136,7 +146,7 @@ def stop_arrivals(positions: DataFrame, schedule: DataFrame) -> DataFrame:
         .where("b = 1")
         .select(
             "service_date", "vehicle_type", "vehicle_number", "line", "brigade", "trip_id",
-            "trip_headsign", F.col("seq").alias("stop_sequence"), "stop_id", "stop_name",
+            "trip_headsign", F.col("seq").alias("stop_sequence"), "stop_id", "stop_name", "stop_lat", "stop_lon",
             F.timestamp_seconds("scheduled_s").alias("scheduled_local"),
             F.timestamp_seconds("gps_s").alias("actual_local"),
             "delay_s", F.round("distance_m").alias("distance_m"),
@@ -168,22 +178,36 @@ def main() -> None:
 
     positions = local_positions(read("bronze/vehicle_positions")).cache()
     trips, stop_times, stops, calendar_dates = (
-        latest_snapshot(read(f"reference/{name}")) for name in ("trips", "stop_times", "stops", "calendar_dates")
+        read(f"reference/{name}") for name in ("trips", "stop_times", "stops", "calendar_dates")
     )
     # a night trip belongs to the previous service date
-    dates = positions.select("local_date").distinct()
-    service_dates = dates.select(F.col("local_date").alias("service_date")).union(
-        dates.select(F.date_sub("local_date", 1))
-    ).distinct()
+    local_dates = [r[0] for r in positions.select("local_date").distinct().collect()]
+    dates = sorted({d - timedelta(days=back) for d in local_dates for back in (0, 1)})
+    snapshots = snapshot_for_each_date(calendar_dates, dates)
+    if not snapshots:
+        raise SystemExit("No timetable for the GPS dates - run batch/reference_data.py on the day you collect.")
+    print("timetable used (service date -> snapshot):", {str(d): str(v) for d, v in sorted(snapshots.items())})
 
     # only trips of lines + brigades that actually appear in the GPS data
     seen = positions.select("line", "brigade").distinct()
-    schedule = scheduled_stops(
-        trips.join(F.broadcast(seen.withColumnRenamed("line", "route_id")), ["route_id", "brigade"], "left_semi"),
-        stop_times, stops, calendar_dates, service_dates,
-    )
+    wanted = F.broadcast(seen.withColumnRenamed("line", "route_id"))
+    schedules = []
+    for service_date, snapshot in snapshots.items():
+        day = lambda table: table.where(F.col("snapshot_date") == F.lit(snapshot))
+        schedules.append(
+            scheduled_stops(
+                day(trips).join(wanted, ["route_id", "brigade"], "left_semi"),
+                day(stop_times),
+                day(stops),
+                day(calendar_dates),
+                spark.createDataFrame([(service_date,)], "service_date DATE"),
+            )
+        )
+    schedule = reduce(DataFrame.unionByName, schedules)
 
-    stop_arrivals(positions, schedule).write.format("delta").mode("overwrite").save(
+    stop_arrivals(positions, schedule).write.format("delta").mode("overwrite").option(
+        "overwriteSchema", "true"
+    ).save(
         f"{LAKE_PATH}/silver/stop_arrivals"
     )
 
